@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { readFileSync } from "node:fs";
 import { useEffect, useRef, useState } from "react";
-import { Box, Text, render } from "ink";
+import { Box, Text, render, renderToString, useInput } from "ink";
 import {
   OpenUITuiRenderer,
   renderOpenUIStatic,
@@ -42,6 +42,8 @@ ENVIRONMENT (for --prompt, piped prompts, and live --demo)
   OPENAI_API_KEY         API key fallback
   OPENAI_BASE_URL        Default https://api.openai.com/v1 (OpenAI-compatible)
   OPENAI_MODEL           Default gpt-4o-mini
+  On an interactive TTY with no key set, live mode opens a BYOK setup prompt
+  (Base URL, API Key, Model, or "Set later / run --offline"). Non-TTY runs exit 1.
 
 STDIN
   Piped input that looks like OpenUI Lang (assignment lines such as $x = ... or
@@ -268,6 +270,9 @@ function makeLocalStream(source: string, speed: number): StartFn {
 // LLM configuration + HTTP/SSE streaming
 // ---------------------------------------------------------------------------
 
+const DEFAULT_BASE_URL = "https://api.openai.com/v1";
+const DEFAULT_MODEL = "gpt-4o-mini";
+
 interface LlmConfig {
   apiKey: string;
   baseUrl: string;
@@ -275,10 +280,31 @@ interface LlmConfig {
   model: string;
 }
 
+/** Environment-provided defaults for the BYOK prompt (Base URL / Model). */
+function envLlmDefaults(): { baseUrl: string; model: string } {
+  return {
+    baseUrl: process.env.OPENAI_BASE_URL?.trim() || DEFAULT_BASE_URL,
+    model: process.env.OPENAI_MODEL?.trim() || DEFAULT_MODEL,
+  };
+}
+
 function hasApiKey(): boolean {
   return Boolean(
     process.env.OPENUI_API_KEY?.trim() || process.env.OPENAI_API_KEY?.trim(),
   );
+}
+
+function makeLlmConfig(apiKey: string, baseUrl: string, model: string): LlmConfig {
+  const rawBase = (baseUrl.trim() || DEFAULT_BASE_URL).replace(/\/+$/, "");
+  const endpoint = rawBase.endsWith("/chat/completions")
+    ? rawBase
+    : `${rawBase}/chat/completions`;
+  return {
+    apiKey: apiKey.trim(),
+    baseUrl: rawBase,
+    endpoint,
+    model: model.trim() || DEFAULT_MODEL,
+  };
 }
 
 function resolveLlmConfig(hint?: string): LlmConfig {
@@ -288,18 +314,312 @@ function resolveLlmConfig(hint?: string): LlmConfig {
     throw new Error(
       "Missing API key: set OPENUI_API_KEY or OPENAI_API_KEY" +
         (hint ? ` ${hint}` : "") +
-        ". Optional: OPENAI_BASE_URL (default https://api.openai.com/v1) and OPENAI_MODEL (default gpt-4o-mini). " +
+        `. Optional: OPENAI_BASE_URL (default ${DEFAULT_BASE_URL}) and OPENAI_MODEL (default ${DEFAULT_MODEL}). ` +
         "For a keyless local demo, run `openui-tui --demo --offline`.",
     );
   }
   const rawBase = (
-    process.env.OPENAI_BASE_URL?.trim() || "https://api.openai.com/v1"
+    process.env.OPENAI_BASE_URL?.trim() || DEFAULT_BASE_URL
   ).replace(/\/+$/, "");
-  const endpoint = rawBase.endsWith("/chat/completions")
-    ? rawBase
-    : `${rawBase}/chat/completions`;
-  const model = process.env.OPENAI_MODEL?.trim() || "gpt-4o-mini";
-  return { apiKey, baseUrl: rawBase, endpoint, model };
+  const model = process.env.OPENAI_MODEL?.trim() || DEFAULT_MODEL;
+  return makeLlmConfig(apiKey, rawBase, model);
+}
+
+// ---------------------------------------------------------------------------
+// First-run BYOK setup prompt (interactive TTY only)
+// ---------------------------------------------------------------------------
+
+const BYOK_ACTION_INDEX = 3;
+const BYOK_FOCUS_COUNT = 4;
+
+/**
+ * Static plain-text version of the BYOK setup screen for non-TTY output.
+ * Uses Ink's static renderer (never touches raw mode) so headless runs see
+ * the same Base URL / API key / Model instructions as interactive users.
+ * NOTE: kept for `--help` / documentation use only; non-TTY missing-key runs
+ * print the compact CLI error instead of this box.
+ */
+function byokSetupText(hint?: string): string {
+  try {
+    return renderToString(
+      <ByokSetup hint={hint} staticMode onDone={() => undefined} />,
+    ).trimEnd();
+  } catch {
+    return "";
+  }
+}
+
+function maskSecret(value: string): string {
+  return "•".repeat(Math.min(value.length, 48));
+}
+
+function sanitizeTypedInput(input: string): string {
+  return input.replace(/[\r\n\t]/g, "").replace(/[\x00-\x1f\x7f]/g, "");
+}
+
+interface ByokFieldProps {
+  focused: boolean;
+  label: string;
+  value: string;
+  placeholder: string;
+  masked?: boolean;
+}
+
+function ByokField({ focused, label, value, placeholder, masked }: ByokFieldProps) {
+  const shown = masked ? maskSecret(value) : value;
+  return (
+    <Box>
+      <Text color={focused ? "cyanBright" : "gray"}>{focused ? "▶ " : "  "}</Text>
+      <Box width={10}>
+        <Text bold color={focused ? "cyanBright" : "gray"}>
+          {label}
+        </Text>
+      </Box>
+      <Text color={focused ? "cyanBright" : "gray"}>[</Text>
+      {shown ? (
+        <Text color={focused ? "white" : "gray"}>{shown}</Text>
+      ) : (
+        <Text color="gray" dimColor>
+          {placeholder}
+        </Text>
+      )}
+      {focused ? <Text color="cyanBright">▏</Text> : null}
+      <Text color={focused ? "cyanBright" : "gray"}>]</Text>
+    </Box>
+  );
+}
+
+interface ByokSetupProps {
+  hint?: string;
+  /** Render only (no keyboard input); used for the non-TTY static fallback. */
+  staticMode?: boolean;
+  onDone: (config: LlmConfig | null) => void;
+}
+
+function ByokSetup({ hint, staticMode, onDone }: ByokSetupProps) {
+  const defaults = envLlmDefaults();
+  const [baseUrl, setBaseUrl] = useState(defaults.baseUrl);
+  const [apiKey, setApiKey] = useState("");
+  const [model, setModel] = useState(defaults.model);
+  const [focus, setFocus] = useState(1);
+  const [error, setError] = useState<string | null>(null);
+  const doneRef = useRef(false);
+  const active = Boolean(
+    !staticMode &&
+      process.stdin &&
+      process.stdin.isTTY &&
+      process.stdout &&
+      process.stdout.isTTY,
+  );
+
+  const finish = (config: LlmConfig | null) => {
+    if (doneRef.current) return;
+    doneRef.current = true;
+    onDone(config);
+  };
+
+  const submit = () => {
+    const key = apiKey.trim();
+    if (!key) {
+      setError(
+        "API key is required. Paste or type your key, or choose “Set later / run --offline”.",
+      );
+      setFocus(1);
+      return;
+    }
+    const rawBase = (baseUrl.trim() || DEFAULT_BASE_URL).replace(/\/+$/, "");
+    if (!/^https?:\/\//i.test(rawBase)) {
+      setError("Base URL must start with http:// or https://");
+      setFocus(0);
+      return;
+    }
+    finish(makeLlmConfig(key, rawBase, model));
+  };
+
+  const moveFocus = (delta: number) => {
+    setError(null);
+    setFocus((current) => (current + delta + BYOK_FOCUS_COUNT) % BYOK_FOCUS_COUNT);
+  };
+
+  useInput(
+    (input, key) => {
+      if (doneRef.current) return;
+
+      if (key.escape) {
+        finish(null);
+        return;
+      }
+      if (key.tab) {
+        moveFocus(key.shift ? -1 : 1);
+        return;
+      }
+      if (key.downArrow) {
+        moveFocus(1);
+        return;
+      }
+      if (key.upArrow) {
+        moveFocus(-1);
+        return;
+      }
+
+      if (focus === BYOK_ACTION_INDEX) {
+        if (key.return || input === " ") finish(null);
+        return;
+      }
+
+      const current = focus === 0 ? baseUrl : focus === 1 ? apiKey : model;
+      const setCurrent = (next: string) => {
+        if (focus === 0) setBaseUrl(next);
+        else if (focus === 1) setApiKey(next);
+        else setModel(next);
+      };
+
+      if (key.backspace || key.delete) {
+        setError(null);
+        setCurrent(current.slice(0, -1));
+        return;
+      }
+      if (key.return) {
+        if (focus === 0) {
+          setError(null);
+          setFocus(1);
+        } else if (focus === 1) {
+          setError(null);
+          setFocus(2);
+        } else {
+          submit();
+        }
+        return;
+      }
+      if (key.ctrl || key.meta) return;
+      const clean = sanitizeTypedInput(input);
+      if (clean) {
+        setError(null);
+        setCurrent(current + clean);
+      }
+    },
+    { isActive: active },
+  );
+
+  return (
+    <Box flexDirection="column" marginTop={1}>
+      <Box
+        borderStyle="round"
+        borderColor="cyan"
+        paddingX={2}
+        paddingY={1}
+        flexDirection="column"
+      >
+        <Box>
+          <Text bold color="cyanBright">
+            ◆ BYOK Setup
+          </Text>
+          <Text color="gray"> — live mode needs your own OpenAI-compatible key</Text>
+        </Box>
+
+        <Box marginTop={1} flexDirection="column">
+          <Text color="gray">
+            Enter your details below for this session, or export them in your shell and re-run:
+          </Text>
+          <Text color="cyan">{"  export OPENUI_API_KEY=\"sk-...\""}</Text>
+          <Text color="gray">
+            {"  OPENAI_API_KEY is also accepted · optional: OPENAI_BASE_URL, OPENAI_MODEL"}
+          </Text>
+          <Text color="gray" dimColor>
+            Keys stay in memory for this run only and are never written to disk.
+          </Text>
+        </Box>
+
+        <Box marginTop={1} flexDirection="column">
+          <ByokField
+            focused={focus === 0}
+            label="Base URL"
+            value={baseUrl}
+            placeholder={DEFAULT_BASE_URL}
+          />
+          <ByokField
+            focused={focus === 1}
+            label="API Key"
+            value={apiKey}
+            placeholder="sk-…"
+            masked
+          />
+          <ByokField
+            focused={focus === 2}
+            label="Model"
+            value={model}
+            placeholder={DEFAULT_MODEL}
+          />
+          <Box marginTop={1}>
+            <Text color={focus === BYOK_ACTION_INDEX ? "cyanBright" : "gray"}>
+              {focus === BYOK_ACTION_INDEX ? "▶ " : "  "}
+            </Text>
+            <Text
+              bold={focus === BYOK_ACTION_INDEX}
+              color={focus === BYOK_ACTION_INDEX ? "cyanBright" : "gray"}
+            >
+              Set later / run --offline
+            </Text>
+            <Text color="gray" dimColor>
+              {"  (exit without saving)"}
+            </Text>
+          </Box>
+        </Box>
+
+        {hint ? (
+          <Box marginTop={1}>
+            <Text color="gray" dimColor>
+              {hint}
+            </Text>
+          </Box>
+        ) : null}
+        {error ? (
+          <Box marginTop={1}>
+            <Text color="red">✖ {error}</Text>
+          </Box>
+        ) : null}
+      </Box>
+      <Box marginTop={1} paddingX={1}>
+        <Text color="gray">
+          Tab / ↑ / ↓ move · Enter next / continue · Esc set later · Ctrl+C exit
+        </Text>
+      </Box>
+    </Box>
+  );
+}
+
+function promptForByokConfig(hint?: string): Promise<LlmConfig | null> {
+  // Defensive: non-TTY runs can never open the interactive BYOK prompt.
+  if (!process.stdin?.isTTY || !process.stdout?.isTTY) {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    let app: ReturnType<typeof render> | null = null;
+    const finish = (result: LlmConfig | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+      app?.unmount();
+    };
+    app = render(<ByokSetup hint={hint} onDone={finish} />, {
+      exitOnCtrlC: true,
+    });
+    app
+      .waitUntilExit()
+      .then(() => {
+        if (!settled) {
+          settled = true;
+          resolve(null);
+        }
+      })
+      .catch(() => {
+        if (!settled) {
+          settled = true;
+          resolve(null);
+        }
+      });
+  });
 }
 
 interface ChatCompletionChunk {
@@ -548,16 +868,32 @@ interface RunLlmPromptOptions {
   labelPrefix: string;
   interactive: boolean;
   stdoutIsTTY: boolean;
+  interactiveTTY: boolean;
   missingKeyHint?: string;
 }
 
 async function runLlmPrompt(options: RunLlmPromptOptions): Promise<void> {
   let config: LlmConfig;
-  try {
-    config = resolveLlmConfig(options.missingKeyHint);
-  } catch (error) {
-    writeCliError(error);
-    return;
+  if (!hasApiKey() && options.interactiveTTY) {
+    // First-run BYOK setup: open the prompt directly (no leading error line).
+    const entered = await promptForByokConfig(options.missingKeyHint);
+    if (!entered) {
+      // Esc / "Set later": one clear line, no error output, exit 0.
+      writeStatusLine(
+        "openui-tui: live mode skipped — run `openui-tui --demo --offline` for the local demo, or set OPENUI_API_KEY and re-run.",
+      );
+      // Ink's stdin listener can keep the event loop alive after unmount in a
+      // TTY; exit explicitly so Esc / "Set later" returns to the shell.
+      process.exit(0);
+    }
+    config = entered;
+  } else {
+    try {
+      config = resolveLlmConfig(options.missingKeyHint);
+    } catch (error) {
+      writeCliError(error);
+      return;
+    }
   }
 
   const system = buildSystemPrompt({ instructions: options.system ?? undefined });
@@ -732,6 +1068,7 @@ async function main(): Promise<void> {
         labelPrefix: "openui-tui --demo",
         interactive: interactiveTTY,
         stdoutIsTTY,
+        interactiveTTY,
       });
     }
     return;
@@ -789,6 +1126,7 @@ async function main(): Promise<void> {
       labelPrefix: "openui-tui --prompt",
       interactive: interactiveTTY,
       stdoutIsTTY,
+      interactiveTTY,
     });
     return;
   }
@@ -845,6 +1183,7 @@ async function main(): Promise<void> {
       labelPrefix: "openui-tui · stdin prompt",
       interactive: false,
       stdoutIsTTY,
+      interactiveTTY: false,
       missingKeyHint:
         "to stream a piped prompt through an LLM (non-OpenUI-Lang stdin is treated as a prompt; pipe an .oui program or use --file to render locally)",
     });
