@@ -1,0 +1,21 @@
+$name = "Ada Lovelace"
+$email = ""
+$team = "Platform"
+$notify = true
+
+root = Stack([header, profileCard, actions, nextSteps], "vertical", "md")
+header = CardHeader("Request workspace access", "Provision an account for a new teammate")
+profileCard = Card([profileHeader, nameInput, emailInput, teamSelect, notifyCheck], "Profile", true)
+profileHeader = CardHeader("Who needs access?", "All fields bind to live $variables")
+nameInput = Input("Full name", "Ada Lovelace", $name)
+emailInput = Input("Work email", "ada@example.com", $email)
+teamSelect = Select("Team", ["Platform", "Design", "Growth", "Security"], $team)
+notifyCheck = Checkbox("Release notifications", $notify, "Send a weekly digest after provisioning")
+actions = Stack([submitBtn, clearBtn, docsBtn], "horizontal", "sm")
+submitBtn = Button("Submit request", @ToAssistant("Submit the workspace access request"), "primary")
+clearBtn = Button("Clear email", @Set($email, ""), "secondary")
+docsBtn = Button("Security policy", @OpenUrl("https://openui.dev"), "ghost")
+nextSteps = Card([stepsList, divider1, footNote], "What happens next", true)
+stepsList = List(["Identity team reviews the request within one business day", "Workspace and SSO group are provisioned automatically", "The requester receives a welcome email with setup steps"], true, nil)
+divider1 = Divider("Need help?")
+footNote = TextContent("Contact #it-helpdesk if the request is urgent or needs a custom role.", true)
