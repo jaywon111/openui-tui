@@ -6,7 +6,7 @@ A streaming terminal renderer for [OpenUI Lang](https://openui.dev), built on [`
 
 ![openui-tui Ops Dashboard demo](docs/demo.png)
 
-> _Screenshot placeholder — run `npx openui-tui --demo --offline` to see the live dashboard._
+
 
 ## Highlights
 
