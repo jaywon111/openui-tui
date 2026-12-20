@@ -4,7 +4,7 @@ A streaming terminal renderer for [OpenUI Lang](https://openui.dev), built on [`
 
 `openui-tui` parses and evaluates OpenUI Lang with the official language runtime, then maps the resulting element tree to crisp, accessible ANSI components. Partial programs render progressively while tokens arrive, interactive controls support keyboard focus and `$variable` reactivity, and non-TTY environments (CI, pipes, tests) fall back to clean static output without ever touching raw mode.
 
-![openui-tui demo placeholder](./docs/demo.png)
+![openui-tui Ops Dashboard demo](docs/demo.png)
 
 > _Screenshot placeholder — run `npx openui-tui --demo --offline` to see the live dashboard._
 
